@@ -1,15 +1,31 @@
-"""Security and robustness: symlinks, locking, validation, atomicity."""
+"""Security and robustness: reparse points, locking, validation, atomicity."""
 import hashlib
 import json
 import os
 import stat
+import subprocess
+import sys
 import tempfile
+import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest import mock
 
+from common import SCRIPT, make_job, run, write_registry  # noqa: E402  (also extends sys.path)
+
 import export_views
-from common import make_job, run, write_registry
+
+HOLD_LOCK = r"""
+import sys, time
+sys.path.insert(0, sys.argv[2])
+from pathlib import Path
+import workbench
+lock = workbench.WorkspaceLock(Path(sys.argv[1]), timeout=5)
+lock.__enter__()
+print("LOCKED", flush=True)
+time.sleep(float(sys.argv[3]))
+"""
 
 
 def snapshot_for(reg, jobs):
@@ -19,12 +35,35 @@ def snapshot_for(reg, jobs):
             "jobs": jobs, "follows": [], "reviews": []}
 
 
+def make_dir_link(target, link):
+    """Create a symlink, falling back to a Windows junction (no admin needed)."""
+    try:
+        os.symlink(str(target), str(link), target_is_directory=True)
+        return "symlink"
+    except (OSError, NotImplementedError):
+        pass
+    if os.name == "nt":
+        proc = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)],
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        if proc.returncode == 0:
+            return "junction"
+    return None
+
+
+def make_file_link(target, link):
+    try:
+        os.symlink(str(target), str(link))
+        return "symlink"
+    except (OSError, NotImplementedError):
+        return None
+
+
 class ValidationTest(unittest.TestCase):
     def setUp(self):
-        self.jobs = [make_job(1)]
+        self.job = make_job(1)
 
     def check(self, **overrides):
-        job = dict(self.jobs[0])
+        job = dict(self.job)
         job.update(overrides)
         snap = {"schema": export_views.SCHEMA, "mode": "demo", "complete": True,
                 "jobs": [job], "source_job_ids": [job["id"]], "follows": [], "reviews": []}
@@ -73,7 +112,8 @@ class ValidationTest(unittest.TestCase):
 
     def test_untrusted_demo_mode_with_registry_rejected(self):
         import datetime
-        reg = Path(tempfile.mkdtemp()) / "registry.md"
+        tmp = tempfile.mkdtemp()
+        reg = Path(tmp) / "registry.md"
         reg.write_bytes(b"x")
         snap = {"schema": export_views.SCHEMA, "mode": "demo", "complete": True,
                 "jobs": [], "source_job_ids": [], "follows": [], "reviews": []}
@@ -97,72 +137,203 @@ class SourceChangeTest(unittest.TestCase):
 
 
 class LockTest(unittest.TestCase):
-    def test_active_lock_blocks_export(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            ws = Path(tmp) / "ws"
-            run("init", ws)
-            write_registry(ws, [make_job(1)])
-            lock = ws / "job-search-data" / ".workbench.lock"
-            lock.write_text("99999", encoding="ascii")
-            r = run("export", ws, "--format", "csv", "--lock-timeout", "0")
-            self.assertEqual(r.returncode, 1)
-            self.assertIn("占用", r.stderr)
-            self.assertTrue(lock.exists())
-
-    def test_stale_lock_is_recovered(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            ws = Path(tmp) / "ws"
-            run("init", ws)
-            write_registry(ws, [make_job(1)])
-            lock = ws / "job-search-data" / ".workbench.lock"
-            lock.write_text("99999", encoding="ascii")
-            old = 1_600_000_000
-            os.utime(lock, (old, old))
-            r = run("export", ws, "--format", "csv", "--lock-timeout", "2")
-            self.assertEqual(r.returncode, 0, r.stderr)
-            self.assertFalse(lock.exists())
-
-
-class SymlinkTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.root = Path(self.tmp.name)
+        self.ws = Path(self.tmp.name) / "ws"
+        run("init", self.ws)
+        write_registry(self.ws, [make_job(1)])
+        self.lock = self.ws / "job-search-data" / ".workbench.lock"
 
     def tearDown(self):
         self.tmp.cleanup()
 
-    def _symlink(self, target, link):
-        try:
-            os.symlink(str(target), str(link), target_is_directory=True)
-            return True
-        except (OSError, NotImplementedError):
-            return False
+    def _hold(self, seconds=20):
+        proc = subprocess.Popen([sys.executable, "-c", HOLD_LOCK, str(self.ws / "job-search-data"),
+                                 str(SCRIPT.parent), str(seconds)],
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        line = proc.stdout.readline()
+        self.assertIn("LOCKED", line)
+        return proc
 
-    def test_symlinked_data_dir_is_rejected(self):
-        outside = self.root / "outside"
-        outside.mkdir()
-        ws = self.root / "ws"
-        ws.mkdir()
-        if not self._symlink(outside, ws / "job-search-data"):
-            self.skipTest("symlinks unavailable")
-        r = run("init", ws)
+    def test_live_lock_blocks_export(self):
+        proc = self._hold()
+        try:
+            r = run("export", self.ws, "--format", "csv", "--lock-timeout", "1")
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("占用", r.stderr)
+        finally:
+            proc.kill()
+            proc.wait(timeout=10)
+
+    def test_long_running_lock_survives_old_mtime(self):
+        proc = self._hold()
+        try:
+            old = 1_600_000_000
+            os.utime(self.lock, (old, old))
+            r = run("export", self.ws, "--format", "csv", "--lock-timeout", "1")
+            self.assertEqual(r.returncode, 1, "a live lock must not be dropped by age")
+            self.assertIn("占用", r.stderr)
+        finally:
+            proc.kill()
+            proc.wait(timeout=10)
+
+    def test_dead_lock_file_does_not_block(self):
+        self.lock.write_text("99999", encoding="ascii")
+        old = 1_600_000_000
+        os.utime(self.lock, (old, old))
+        start = time.time()
+        r = run("export", self.ws, "--format", "csv", "--lock-timeout", "3")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertLess(time.time() - start, 15)
+        self.assertTrue(self.lock.exists(), "lock file is reused, not deleted")
+
+    def test_timeout_is_bounded(self):
+        proc = self._hold()
+        try:
+            start = time.time()
+            r = run("export", self.ws, "--format", "csv", "--lock-timeout", "0.5")
+            elapsed = time.time() - start
+            self.assertEqual(r.returncode, 1)
+            self.assertLess(elapsed, 10, "timeout must not loop forever")
+        finally:
+            proc.kill()
+            proc.wait(timeout=10)
+
+    def test_lock_symlink_rejected(self):
+        outside = Path(self.tmp.name) / "outside.txt"
+        outside.write_text("KEEP", encoding="utf-8")
+        if self.lock.exists():
+            self.lock.unlink()
+        if make_file_link(outside, self.lock) is None:
+            self.skipTest("file symlinks unavailable")
+        r = run("export", self.ws, "--format", "csv")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("符号链接", r.stderr)
+        self.assertEqual(outside.read_text(encoding="utf-8"), "KEEP")
+
+
+class ReparsePathTest(unittest.TestCase):
+    """Every workspace entry must reject symlinks, junctions and dangling links."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.ws = self.root / "ws"
+        run("init", self.ws)
+        self.base = self.ws / "job-search-data"
+        self.outside = self.root / "outside"
+        self.outside.mkdir()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _move_out(self, name, is_dir=True):
+        target = self.base / name
+        if target.is_dir() and not target.is_symlink():
+            target.rmdir()
+        elif target.exists():
+            target.unlink()
+        kind = make_dir_link(self.outside, target) if is_dir else make_file_link(self.outside / "file.txt", target)
+        if kind is None:
+            self.skipTest("cannot create reparse point")
+        return kind
+
+    def test_backups_directory_link_rejected(self):
+        self._move_out("backups")
+        write_registry(self.ws, [make_job(1)])
+        r = run("backup", self.ws)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("符号链接", r.stderr)
+        self.assertEqual(list(self.outside.iterdir()), [], "must not write outside")
+
+    def test_evidence_directory_link_rejected(self):
+        self._move_out("evidence")
+        r = run("init", self.ws)
         self.assertEqual(r.returncode, 1)
         self.assertIn("符号链接", r.stderr)
 
-    @unittest.skipIf(os.name == "nt", "symlink creation needs privileges on Windows")
-    def test_symlinked_views_dir_is_rejected(self):
-        outside = self.root / "outside"
-        outside.mkdir()
-        ws = self.root / "ws"
-        run("init", ws)
-        views = ws / "job-search-data" / "views"
-        views.rmdir()
-        if not self._symlink(outside, views):
-            self.skipTest("symlinks unavailable")
-        write_registry(ws, [make_job(1)])
-        r = run("export", ws, "--format", "csv")
+    def test_views_directory_link_rejected(self):
+        self._move_out("views")
+        write_registry(self.ws, [make_job(1)])
+        r = run("export", self.ws, "--format", "csv")
         self.assertEqual(r.returncode, 1)
         self.assertIn("views", r.stderr)
+
+    def test_profile_symlink_rejected(self):
+        outside_file = self.outside / "profile.md"
+        outside_file.write_text("KEEP", encoding="utf-8")
+        target = self.base / "profile.md"
+        target.unlink()
+        if make_file_link(outside_file, target) is None:
+            self.skipTest("file symlinks unavailable")
+        r = run("init", self.ws)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("符号链接", r.stderr)
+        self.assertEqual(outside_file.read_text(encoding="utf-8"), "KEEP")
+
+    def test_registry_symlink_rejected(self):
+        outside_file = self.outside / "registry.md"
+        outside_file.write_text("KEEP", encoding="utf-8")
+        target = self.base / "registry.md"
+        target.unlink()
+        if make_file_link(outside_file, target) is None:
+            self.skipTest("file symlinks unavailable")
+        r = run("check", self.ws)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("符号链接", r.stderr)
+
+    def test_dangling_views_link_rejected(self):
+        target = self.base / "views"
+        target.rmdir()
+        if make_dir_link(self.root / "does-not-exist", target) is None:
+            self.skipTest("cannot create reparse point")
+        write_registry(self.ws, [make_job(1)])
+        r = run("export", self.ws, "--format", "csv")
+        self.assertEqual(r.returncode, 1)
+
+    def test_workspace_itself_link_rejected(self):
+        link = self.root / "linked-ws"
+        if make_dir_link(self.ws, link) is None:
+            self.skipTest("cannot create reparse point")
+        r = run("init", link)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("符号链接", r.stderr)
+
+
+class DoctorTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.ws = Path(self.tmp.name) / "ws"
+        run("init", self.ws)
+        self.base = self.ws / "job-search-data"
+        self.outside = Path(self.tmp.name) / "outside.txt"
+        self.outside.write_text("KEEP", encoding="utf-8")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_never_overwrites_existing_probe_name(self):
+        probe = self.base / ".write-probe"
+        probe.write_text("KEEP", encoding="utf-8")
+        r = run("doctor", self.ws)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(probe.read_text(encoding="utf-8"), "KEEP")
+
+    def test_symlinked_probe_does_not_overwrite_target(self):
+        probe = self.base / ".write-probe"
+        if make_file_link(self.outside, probe) is None:
+            self.skipTest("file symlinks unavailable")
+        r = run("doctor", self.ws)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.outside.read_text(encoding="utf-8"), "KEEP")
+
+    def test_concurrent_doctor_leaves_no_temp_files(self):
+        def one(_):
+            return run("doctor", self.ws).returncode
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            codes = list(pool.map(one, range(4)))
+        self.assertEqual(codes, [0, 0, 0, 0])
+        self.assertEqual(list(self.base.glob(".doctor-*")), [])
 
 
 class LedgerTest(unittest.TestCase):

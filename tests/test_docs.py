@@ -6,10 +6,12 @@ from pathlib import Path
 
 from common import ROOT
 
-VERSION = "2.0.1"
+VERSION = "2.0.2"
 REQUIRED = ["README.md", "AGENTS.md", "CHAT.md", "PUBLISH.md", "CHANGELOG.md",
             "SECURITY.md", "INSTALL.md", "TEST_REPORT.md", "LICENSE",
-            "requirements.txt", ".gitignore", ".github/workflows/test.yml",
+            "requirements.txt", ".gitignore", ".gitattributes",
+            ".github/workflows/test.yml",
+            "tools/build_release.py",
             "skills/job-search-workbench/SKILL.md",
             "skills/job-search-workbench/references/fields.md",
             "skills/job-search-workbench/references/profile.md",

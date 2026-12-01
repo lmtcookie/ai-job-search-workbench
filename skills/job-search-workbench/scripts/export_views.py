@@ -1,14 +1,14 @@
 """AI Job Search Workbench - read-only snapshot views.
 
-V2.0.1: no network access, never writes the ledger. Exports are derived
+V2.0.2: no network access, never writes the ledger. Exports are derived
 from a validated snapshot of the user's registry.md and written atomically.
 """
-import argparse, csv, hashlib, json, math, os, re, sys, tempfile
+import argparse, csv, hashlib, json, math, os, re, stat, sys, tempfile
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
-VERSION = "2.0.1"
+VERSION = "2.0.2"
 SCHEMA = "hw-workbench-1"
 CN = timezone(timedelta(hours=8))
 MAX_TEXT = 32000  # Excel cell limit is 32767; keep headroom.
@@ -280,18 +280,30 @@ def write_csv(path, rows, today, mode, source_hash):
                         today.isoformat(), source_hash, VERSION] + [safe_cell(r.get(k)) for k, _, _ in COLS])
 
 
+def _is_reparse(path):
+    p = Path(path)
+    try:
+        st = os.lstat(p)
+    except (OSError, ValueError):
+        return False
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    return bool(getattr(st, "st_file_attributes", 0)
+                & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400))
+
+
 def _resolve_outdir(registry, demo_dir):
     if registry is not None:
         registry = Path(registry).resolve(strict=True)
         require(registry.is_file() and registry.name == "registry.md", "需要实际registry.md")
-        require(not registry.is_symlink(), "拒绝符号链接账本")
+        require(not _is_reparse(registry), "拒绝符号链接账本")
         outdir = registry.parent / "views"
-        require(not outdir.is_symlink(), "拒绝指向其他目录的views链接")
+        require(not _is_reparse(outdir), "拒绝指向其他目录的views链接")
         outdir.mkdir(parents=True, exist_ok=True)
         require(outdir.resolve().parent == registry.parent.resolve(), "导出目录越界")
         return registry, outdir
     outdir = Path(demo_dir)
-    require(not outdir.is_symlink(), "拒绝符号链接导出目录")
+    require(not _is_reparse(outdir), "拒绝符号链接导出目录")
     outdir.mkdir(parents=True, exist_ok=True)
     return None, outdir
 
@@ -314,7 +326,7 @@ def export(snapshot, registry=None, demo_dir=None, fmt="auto", today=None):
     mode = snapshot["mode"]
     source_hash = snapshot.get("source_sha256", "")
     dest = outdir / (("演示_" if mode == "demo" else "") + "求职总表." + fmt)
-    require(not dest.is_symlink(), "拒绝覆盖符号链接总表")
+    require(not _is_reparse(dest), "拒绝覆盖符号链接总表")
     fd, name = tempfile.mkstemp(prefix=".jobview-", suffix="." + fmt, dir=str(outdir))
     os.close(fd)
     tmp = Path(name)

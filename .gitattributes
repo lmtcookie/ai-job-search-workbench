@@ -1,0 +1,21 @@
+# Normalise text to LF in the repository and in every checkout,
+# so release archives and Skill ZIPs are byte-identical.
+* text=auto eol=lf
+*.py text eol=lf
+*.md text eol=lf
+*.txt text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.json text eol=lf
+LICENSE text eol=lf
+.gitattributes text eol=lf
+.gitignore text eol=lf
+
+# Binary assets must never be line-ending converted.
+*.zip binary
+*.xlsx binary
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.pdf binary

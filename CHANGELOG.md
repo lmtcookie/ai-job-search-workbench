@@ -1,5 +1,24 @@
 # 更新记录
 
+## V2.0.2 — 2026-12-01
+
+独立复验后的安全补丁版本。仅修复已复现缺陷与打包一致性，不新增功能。
+
+### 安全修复
+- **备份目录越界**：`backup` 现在校验 `backups` 目录及其真实归属，拒绝符号链接、Windows Junction 等重解析点；备份创建改为 `O_EXCL` 独占，旧备份清理只处理本目录内的普通文件。
+- **Doctor 文件覆盖**：`doctor` 改用 `tempfile.mkstemp` 唯一临时文件，不再触碰固定的 `.write-probe`；已有同名文件、符号链接目标与并发调用均不会被覆盖。
+- **统一路径检查**：`init` / `check` / `export` / `backup` / `doctor` 共用同一套检查，覆盖 `job-search-data`、`registry.md`、`profile.md`、`evidence`、`backups`、`views`、锁文件与导出目标，拒绝符号链接、Junction、悬空链接和越界路径。
+- **文件锁可靠性**：改用操作系统内核锁（POSIX `flock` / Windows `msvcrt.locking`），进程退出或崩溃时由内核释放；移除按文件年龄删除的逻辑，不再误删长时间运行的有效锁，也不会在删除失败时无限循环。
+
+### 打包一致性
+- 新增 `.gitattributes`，全部文本统一 `eol=lf`，二进制资产标记为 binary。
+- 新增 `tools/build_release.py`：直接从 Git blob 生成源码 ZIP、Skill ZIP 与纯聊天版，逐文件 SHA256 比对后才输出清单。
+- 修正 V2.0.1 报告中的表述：此前 Skill ZIP 与源码 ZIP 是**文本内容一致但换行不同**，并非逐字节一致；本版起为逐字节一致。
+
+### 测试
+- 新增备份目录重解析点、doctor 探针冲突/符号链接/并发、profile 与 evidence 链接、悬空链接、活锁跨陈旧阈值、死锁文件、锁超时上界、LF 规范与打包字节一致等回归用例。
+- CI 矩阵与隐私扫描保持不变。
+
 ## V2.0.1 — 2026-12-01
 
 面向公开发布的通用化与隐私加固版本。仍为预发布，真实客户端待逐端验收。

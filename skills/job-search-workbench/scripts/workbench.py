@@ -5,20 +5,26 @@ Commands:
   check   validate the ledger and report counts (no files written)
   export  write the seven-sheet workbook or a CSV fallback, atomically
   backup  copy the ledger into backups/ with a content hash
+  doctor  report Python, openpyxl, workspace and writability
 
 No network access. The ledger is only ever read, never rewritten.
 Python 3.9+; openpyxl is optional (CSV fallback).
+
+Path checks here reject symlinks / reparse points and paths that escape the
+workspace. This is defence in depth for accidental or malicious local links,
+NOT an operating-system sandbox; it cannot stop a process that already has
+write access to the workspace.
 """
-import argparse, hashlib, json, os, re, shutil, sys, time
-from datetime import datetime, timedelta, timezone
+import argparse, hashlib, json, os, re, stat, sys, tempfile, time
+from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from export_views import (CN, SCHEMA, VERSION, export, require, sha, validate)  # noqa: E402
+from export_views import CN, SCHEMA, VERSION, export, require, sha, validate  # noqa: E402
 
 LOCK_NAME = ".workbench.lock"
-LOCK_STALE_SECONDS = 600
 MAX_BACKUPS = 20
+_REPARSE = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
 
 REGISTRY_TEMPLATE = """# 求职账本
 
@@ -39,7 +45,7 @@ PROFILE_TEMPLATE = """# 个人求职条件
 - 职业/职能：未知
 - 主要工作内容：未知
 - 工作年限：未知
-- 可复用的项目或成果：未知
+- 可复用项目或成果：未知
 
 ## 求职方向
 - 目标岗位：未知
@@ -71,67 +77,158 @@ PROFILE_TEMPLATE = """# 个人求职条件
 """
 
 
-class WorkspaceLock(object):
-    """Portable advisory lock; refuses concurrent exports instead of corrupting data."""
-
-    def __init__(self, base, timeout=15.0):
-        self.path = Path(base) / LOCK_NAME
-        self.timeout = float(timeout)
-        self.created = False
-
-    def __enter__(self):
-        deadline = time.time() + self.timeout
-        while True:
-            try:
-                fd = os.open(str(self.path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-                try:
-                    os.write(fd, str(os.getpid()).encode("ascii"))
-                finally:
-                    os.close(fd)
-                self.created = True
-                return self
-            except FileExistsError:
-                try:
-                    age = time.time() - self.path.stat().st_mtime
-                except FileNotFoundError:
-                    continue
-                if age > LOCK_STALE_SECONDS:
-                    try:
-                        self.path.unlink()
-                    except OSError:
-                        pass
-                    continue
-                if time.time() >= deadline:
-                    raise ValueError("工作区正被另一个进程占用，已停止以避免并发覆盖: " + str(self.path))
-                time.sleep(0.1)
-
-    def __exit__(self, *exc):
-        if self.created:
-            try:
-                self.path.unlink()
-            except OSError:
-                pass
+def is_reparse_point(path):
+    """True for symlinks, Windows junctions and other reparse points (also when dangling)."""
+    p = Path(path)
+    try:
+        st = os.lstat(p)
+    except (OSError, ValueError):
         return False
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    return bool(getattr(st, "st_file_attributes", 0) & _REPARSE)
+
+
+def _inside(path, root):
+    p = Path(path).resolve(strict=False)
+    r = Path(root).resolve(strict=False)
+    return p == r or r in p.parents
+
+
+def require_safe_dir(path, root, label):
+    """Reject reparse points and any directory resolving outside root."""
+    p = Path(path)
+    require(not is_reparse_point(p), label + " 不得是符号链接或重解析点: " + str(p))
+    if p.exists():
+        require(p.is_dir(), label + " 不是目录: " + str(p))
+    require(_inside(p, root), label + " 路径越界: " + str(p))
+    return p
+
+
+def require_safe_file(path, root, label):
+    p = Path(path)
+    require(not is_reparse_point(p), label + " 不得是符号链接或重解析点: " + str(p))
+    require(_inside(p, root), label + " 路径越界: " + str(p))
+    return p
 
 
 def resolve_workspace(workspace, create=False):
     ws = Path(workspace).expanduser()
     if create:
+        require(not is_reparse_point(ws), "工作区不得是符号链接或重解析点: " + str(ws))
         ws.mkdir(parents=True, exist_ok=True)
     require(ws.exists() and ws.is_dir(), "工作区目录不存在: " + str(ws))
     ws = ws.resolve()
     base = ws / "job-search-data"
-    require(base.parent == ws, "工作区路径异常")
+    require_safe_dir(base, ws, "数据目录")
     if base.exists():
-        require(not base.is_symlink(), "拒绝符号链接的数据目录: " + str(base))
         require(base.resolve().parent == ws, "数据目录越界: " + str(base))
     return ws, base
 
 
+def ensure_subdir(base, name, create=True):
+    return _ensure_dir(base / name, base, name, create)
+
+
+def _ensure_dir(path, root, label, create):
+    require_safe_dir(path, root, label)
+    if create and not path.exists():
+        path.mkdir()
+    require_safe_dir(path, root, label)
+    require(Path(path).resolve().parent == Path(root).resolve(), label + " 归属异常: " + str(path))
+    return Path(path)
+
+
+class WorkspaceLock(object):
+    """Kernel-backed advisory lock.
+
+    The operating system releases the lock when the process exits or crashes,
+    so there is no age-based stale removal, no deletion race, and a long export
+    cannot lose its lock to another process.
+    """
+
+    def __init__(self, base, timeout=15.0):
+        self.path = Path(base) / LOCK_NAME
+        self.timeout = float(timeout)
+        self.fd = None
+
+    def _try_lock(self, fd):
+        if os.name == "nt":
+            import msvcrt
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def _unlock(self, fd):
+        try:
+            if os.name == "nt":
+                import msvcrt
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+
+    def __enter__(self):
+        p = self.path
+        require(not is_reparse_point(p), "锁文件不得是符号链接或重解析点: " + str(p))
+        flags = os.O_CREAT | os.O_RDWR
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        fd = os.open(str(p), flags, 0o600)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            os.close(fd)
+            raise ValueError("锁文件不是普通文件: " + str(p))
+        deadline = time.monotonic() + self.timeout
+        try:
+            while True:
+                try:
+                    self._try_lock(fd)
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise ValueError("工作区正被另一个进程占用，已停止以避免并发覆盖: " + str(p))
+                    time.sleep(0.05)
+            try:
+                os.ftruncate(fd, 0)
+                os.write(fd, str(os.getpid()).encode("ascii"))
+            except OSError:
+                pass
+            self.fd = fd
+            return self
+        except BaseException:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise
+
+    def __exit__(self, *exc):
+        if self.fd is not None:
+            self._unlock(self.fd)
+            try:
+                os.close(self.fd)
+            except OSError:
+                pass
+            self.fd = None
+        return False
+
+
 def registry_path(base):
     reg = Path(base) / "registry.md"
-    require(not reg.is_symlink(), "拒绝符号链接账本")
+    require_safe_file(reg, base, "账本")
     return reg
+
+
+def profile_path(base):
+    prof = Path(base) / "profile.md"
+    require_safe_file(prof, base, "条件文件")
+    return prof
 
 
 def parse_registry(reg):
@@ -154,35 +251,38 @@ def parse_registry(reg):
     return raw, digest, data
 
 
+def _snapshot(data, digest):
+    return dict(data, schema=SCHEMA, mode="live", complete=True,
+                source_sha256=digest, source_job_ids=[j.get("id") for j in data["jobs"]])
+
+
 def cmd_init(args):
     ws, base = resolve_workspace(args.workspace, create=True)
-    base.mkdir(parents=True, exist_ok=True)
-    with WorkspaceLock(base):
+    base.mkdir(exist_ok=True)
+    with WorkspaceLock(base, args.lock_timeout):
         for sub in ("evidence", "backups", "views"):
-            (base / sub).mkdir(exist_ok=True)
-        reg = base / "registry.md"
+            ensure_subdir(base, sub)
+        reg = registry_path(base)
+        prof = profile_path(base)
         created = []
-        for path, content in ((reg, REGISTRY_TEMPLATE), (base / "profile.md", PROFILE_TEMPLATE)):
+        for path, content in ((reg, REGISTRY_TEMPLATE), (prof, PROFILE_TEMPLATE)):
+            safe = require_safe_file(path, base, path.name)
             try:
-                with path.open("x", encoding="utf-8", newline="\n") as f:
+                with safe.open("x", encoding="utf-8", newline="\n") as f:
                     f.write(content)
                 created.append(path.name)
             except FileExistsError:
                 pass
         return {"workspace": str(ws), "data_dir": str(base), "created": created,
-                "existing": [p.name for p in (reg, base / "profile.md") if p.exists()],
+                "existing": [p.name for p in (reg, prof) if p.exists()],
                 "version": VERSION, "status": "ready"}
 
 
 def cmd_check(args):
     ws, base = resolve_workspace(args.workspace)
     with WorkspaceLock(base, args.lock_timeout):
-        reg = registry_path(base)
-        raw, digest, data = parse_registry(reg)
-        today = datetime.now(CN).date()
-        snapshot = dict(data, schema=SCHEMA, mode="live", complete=True,
-                        source_sha256=digest, source_job_ids=[j.get("id") for j in data["jobs"]])
-        rows, follows, reviews = validate(snapshot, today, reg)
+        raw, digest, data = parse_registry(registry_path(base))
+        rows, follows, reviews = validate(_snapshot(data, digest), datetime.now(CN).date(), registry_path(base))
         return {"workspace": str(ws), "jobs": len(rows), "follows": len(follows),
                 "reviews": len(reviews), "source_sha256": digest, "version": VERSION,
                 "status": "valid"}
@@ -190,33 +290,57 @@ def cmd_check(args):
 
 def cmd_export(args):
     ws, base = resolve_workspace(args.workspace)
-    reg = registry_path(base)
     with WorkspaceLock(base, args.lock_timeout):
+        reg = registry_path(base)
         raw, digest, data = parse_registry(reg)
-        snapshot = dict(data, schema=SCHEMA, mode="live", complete=True,
-                        source_sha256=digest, source_job_ids=[j.get("id") for j in data["jobs"]])
-        result = export(snapshot, registry=reg, fmt=args.format)
+        result = export(_snapshot(data, digest), registry=reg, fmt=args.format)
         result["workspace"] = str(ws)
         return result
 
 
+def _create_backup_file(backup_dir, stamp, digest):
+    for attempt in range(100):
+        name = "registry-%s-%s%s.md" % (stamp, digest[:8],
+                                        "" if attempt == 0 else "-%d" % attempt)
+        dest = backup_dir / name
+        require_safe_file(dest, backup_dir, "备份文件")
+        try:
+            fd = os.open(str(dest), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            continue
+        return dest, fd
+    raise ValueError("无法创建唯一备份文件")
+
+
 def cmd_backup(args):
     ws, base = resolve_workspace(args.workspace)
-    reg = registry_path(base)
     with WorkspaceLock(base, args.lock_timeout):
+        reg = registry_path(base)
         require(reg.is_file(), "账本不存在，无法备份")
+        backup_dir = ensure_subdir(base, "backups")
         raw = reg.read_bytes()
         digest = hashlib.sha256(raw).hexdigest()
-        backup_dir = base / "backups"
-        backup_dir.mkdir(exist_ok=True)
         stamp = datetime.now(CN).strftime("%Y%m%d-%H%M%S")
-        dest = backup_dir / ("registry-%s-%s.md" % (stamp, digest[:8]))
-        if dest.exists():
-            dest = backup_dir / ("registry-%s-%s-%d.md" % (stamp, digest[:8], os.getpid()))
-        with dest.open("xb") as f:
-            f.write(raw)
+        dest, fd = _create_backup_file(backup_dir, stamp, digest)
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(raw)
+        except BaseException:
+            try:
+                dest.unlink()
+            except OSError:
+                pass
+            raise
+        require_safe_file(dest, backup_dir, "备份文件")
         require(hashlib.sha256(dest.read_bytes()).hexdigest() == digest, "备份校验失败")
-        backups = sorted(backup_dir.glob("registry-*.md"), key=lambda p: p.stat().st_mtime, reverse=True)
+        backups = []
+        for item in backup_dir.glob("registry-*.md"):
+            if is_reparse_point(item) or not item.is_file():
+                continue
+            if item.resolve().parent != backup_dir.resolve():
+                continue
+            backups.append(item)
+        backups.sort(key=lambda p: p.stat().st_mtime, reverse=True)
         for old in backups[MAX_BACKUPS:]:
             try:
                 old.unlink()
@@ -229,19 +353,21 @@ def cmd_backup(args):
 def cmd_doctor(args):
     import platform
     ws, base = resolve_workspace(args.workspace, create=True)
-    base.mkdir(parents=True, exist_ok=True)
+    base.mkdir(exist_ok=True)
     try:
         from openpyxl import __version__ as openpyxl_version
     except ImportError:
         openpyxl_version = None
-    probe = base / ".write-probe"
+    fd, probe = tempfile.mkstemp(prefix=".doctor-", suffix=".tmp", dir=str(base))
     writable = False
     try:
-        probe.write_text("ok", encoding="utf-8")
-        writable = probe.read_text(encoding="utf-8") == "ok"
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+            f.write("ok")
+        with open(probe, "r", encoding="utf-8") as f:
+            writable = f.read() == "ok"
     finally:
         try:
-            probe.unlink()
+            os.unlink(probe)
         except OSError:
             pass
     return {"version": VERSION, "python": platform.python_version(), "platform": platform.platform(),
@@ -253,15 +379,14 @@ def build_parser():
     p = argparse.ArgumentParser(prog="workbench", description="AI 求职工作台 V" + VERSION)
     p.add_argument("--version", action="version", version=VERSION)
     sub = p.add_subparsers(dest="command", required=True)
-    for name, fn, needs_lock in (("init", cmd_init, False), ("check", cmd_check, True),
-                                 ("export", cmd_export, True), ("backup", cmd_backup, True),
-                                 ("doctor", cmd_doctor, False)):
+    for name, fn in (("init", cmd_init), ("check", cmd_check), ("export", cmd_export),
+                     ("backup", cmd_backup), ("doctor", cmd_doctor)):
         sp = sub.add_parser(name)
         sp.add_argument("workspace", type=Path)
         sp.set_defaults(func=fn)
         if name == "export":
             sp.add_argument("--format", choices=["auto", "xlsx", "csv"], default="auto")
-        if needs_lock:
+        if name != "doctor":
             sp.add_argument("--lock-timeout", type=float, default=15.0)
     return p
 

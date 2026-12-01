@@ -24,7 +24,7 @@ class WorkspaceTest(unittest.TestCase):
         self.assertTrue((base / "profile.md").is_file())
         for sub in ("evidence", "backups", "views"):
             self.assertTrue((base / sub).is_dir(), sub)
-        self.assertEqual(out["version"], "2.0.1")
+        self.assertEqual(out["version"], "2.0.2")
         self.assertEqual(sorted(out["created"]), ["profile.md", "registry.md"])
         self.assertIn("未知", (base / "profile.md").read_text(encoding="utf-8"))
         payload = json.loads((base / "registry.md").read_text(encoding="utf-8")
@@ -90,7 +90,7 @@ class WorkspaceTest(unittest.TestCase):
         out = json.loads(r.stdout)
         self.assertTrue(out["writable"])
         self.assertIn(out["export_format"], ("xlsx", "csv"))
-        self.assertEqual(out["version"], "2.0.1")
+        self.assertEqual(out["version"], "2.0.2")
 
     def test_missing_workspace_fails_without_creating(self):
         missing = Path(self.tmp.name) / "不存在"
