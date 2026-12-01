@@ -1,7 +1,24 @@
 # 发布操作（由获授权的 Agent 执行）
-1. 仅在本解压目录操作。确认 GitHub 已登录的账号、目标仓库名、公开可见性、许可证。没有明确公开许可或许可证决定时先询问；不要替用户选择许可证。
-2. 检查全部源码、gitignore、附件及敏感信息；禁止上传外层压缩包、个人资料、历史账本、凭据、缓存。运行 `python -m unittest discover -s tests`（依赖安装需授权）。检查通过才继续。
-3. 优先使用已授权 GitHub CLI：`gh auth status`，`gh repo view OWNER/ai-job-search-workbench`。如已有仓库，停止并确认更新方案，不覆盖、不强推。若未登录，使用官方交互登录，不索要密码或令牌。
-4. 新仓库且已确认公开发布：在源码根目录 `git init -b main`，`git add --all`，`git diff --cached --stat`，检查暂存文件，`git commit -m "Initial universal preview"`，`gh repo create OWNER/ai-job-search-workbench --public --source=. --remote=origin --push`。命令需按实际环境调整；不修改全局 Git 配置。
-5. 使用外层附带的 skill ZIP 和纯聊天版作为 Release 附件。确认 tag 不存在，执行 `gh release create v2.0.0 --prerelease --target main --title "AI 求职工作台 V2.0 Universal" --notes "重建预发布；真实客户端待验收" <skill ZIP实际路径> <纯聊天版实际路径>`。已有 tag 则停止确认。
-6. 使用 `gh repo view`、`gh release view v2.0.0` 验证实际公开地址、提交、附件及预发布状态。报告真实 URL、CI 状态和未验收项。没有 CLI 可用时使用已授权浏览器操作；不能执行则报告阻塞，不冒充成功。
+
+本文件描述维护者发布 V2.0.1 的流程，不针对任何个人环境。
+
+1. 在仓库副本中操作，不触碰用户的私人工作区。确认目标仓库、可见性与许可证（本仓库为 MIT）。
+2. 发布前自查：源码、`gitignore`、附件、暂存区、Git 历史与提交作者；禁止上传个人资料、真实账本、凭据、缓存、导出文件。运行 `python -m unittest discover -s tests` 与 `python tests/privacy_scan.py`，通过才继续。
+3. 确认本地分支与远端一致；已有同名 tag 或 Release 时停止并确认，不强推、不覆盖。
+4. 更新版本号与文档（README、AGENTS、SKILL、CHAT、CHANGELOG、TEST_REPORT），确保源码、Skill ZIP、纯聊天版使用相同版本与业务规则。
+5. 提交并推送 `main`：
+   ```sh
+   git add --all
+   git diff --cached --stat
+   git commit -m "Release V2.0.1: generic, privacy-hardened"
+   git push origin main
+   ```
+6. 从 `skills/job-search-workbench/` 重新打包 Skill ZIP（不要从私人工作区打包），确认 ZIP 内容与仓库源码一致，再创建预发布：
+   ```sh
+   gh release create v2.0.1 --prerelease --target main \
+     --title "AI 求职工作台 V2.0.1 Universal" --notes-file RELEASE_NOTES.md \
+     <skill-zip> <chat-md>
+   ```
+   或使用 GitHub API 等价操作。
+7. 用匿名方式验证：仓库页、`README.md`、`LICENSE`、Release 页、两个附件均返回 200；附件 SHA256 与本地一致；CI 双平台通过。
+8. 如实报告 URL、提交、CI 状态与未验收项；不把模拟测试标为真实平台验收。

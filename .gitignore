@@ -1,8 +1,63 @@
+# 忽略规则：个人数据与本地环境
+
+# 求职工作区（账本、条件、证据、备份、导出）
 job-search-data/
 **/job-search-data/
-.env
-.env.*
-__pycache__/
+**/job-search-data/**
+registry.md
+**/registry.md
+/profile.md
+backups/
+**/backups/
+evidence/
+**/evidence/
+
+# 简历与个人资料
+resume*
+Resume*
+RESUME*
+简历*
+CV.*
+cv.*
+
+# 导出文件与临时快照
 *.xlsx
 *.csv
-*.pyc
+*.tmp
+*.temp
+.jobview-*
+~$*
+
+# 日志与缓存
+*.log
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+htmlcov/
+.coverage
+
+# 凭据与密钥
+.env
+.env.*
+*.key
+*.pem
+*.p12
+*credential*
+*secret*
+secrets.*
+
+# 本地 IDE / 智能体私人配置
+.vscode/
+.idea/
+.claude/
+.cursor/
+.agent/
+.openclaw/
+*.local
+
+# 系统文件
+.DS_Store
+Thumbs.db
+desktop.ini
