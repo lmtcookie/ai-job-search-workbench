@@ -1,0 +1,8 @@
+job-search-data/
+**/job-search-data/
+.env
+.env.*
+__pycache__/
+*.xlsx
+*.csv
+*.pyc
