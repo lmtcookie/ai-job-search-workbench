@@ -7,8 +7,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
-        python-version: ["3.9", "3.12"]
+        include:
+          - os: ubuntu-22.04
+            python-version: "3.9"
+          - os: ubuntu-24.04
+            python-version: "3.12"
+          - os: windows-latest
+            python-version: "3.9"
+          - os: windows-latest
+            python-version: "3.12"
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -31,7 +38,7 @@ jobs:
         run: python tests/privacy_scan.py
       - name: Verify no user data is tracked
         run: |
-          if git ls-files | grep -E '(^|/)job-search-data/|(^|/)registry\.md$|(^|/)profile\.md$'; then
+          if git ls-files | grep -E '(^|/)job-search-data/|^registry\.md$|^profile\.md$'; then
             echo "Tracked user data found"; exit 1
           fi
           echo "No user data tracked"

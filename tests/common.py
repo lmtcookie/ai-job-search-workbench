@@ -47,7 +47,9 @@ def write_registry(workspace, jobs=None, follows=None, reviews=None, raw=None):
                             ensure_ascii=False)
                + "\n```\n")
     reg = base / "registry.md"
-    reg.write_text(raw, encoding="utf-8", newline="\n")
+    # Path.write_text(newline=...) requires Python 3.10; keep 3.9 compatibility.
+    with reg.open("w", encoding="utf-8", newline="\n") as fh:
+        fh.write(raw)
     return reg
 
 
