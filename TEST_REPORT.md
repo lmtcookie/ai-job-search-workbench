@@ -3,7 +3,7 @@
 ## 环境
 
 - 本地：Windows，Python 3.12.14，openpyxl 3.1.5
-- CI：GitHub Actions `ubuntu-latest` / `windows-latest` × Python 3.9 / 3.12
+- CI：GitHub Actions `ubuntu-22.04` / `ubuntu-24.04` / `windows-latest` × Python 3.9 / 3.12（外加隐私扫描任务）
 - 所有测试使用临时目录与合成数据，不含真实履历
 
 ## 覆盖场景
